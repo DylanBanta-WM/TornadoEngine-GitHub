@@ -12,6 +12,7 @@ use Laravel\Mcp\Server\Attributes\Name;
 use Laravel\Mcp\Server\Tool;
 use Throwable;
 use TornadoEngine\Chat\Models\Conversation;
+use TornadoEngine\GitHub\GitHub;
 use TornadoEngine\GitHub\Maintainer;
 
 #[Name('work_on_module')]
@@ -29,7 +30,7 @@ class WorkOnModuleTool extends Tool
 
         $package = strtolower(trim((string) $request->get('package', '')));
         try {
-            $folder = $maintainer->workOn($package);
+            $folder = GitHub::as($user, fn () => $maintainer->workOn($package));
         } catch (Throwable $e) {
             return Response::error($e->getMessage());
         }

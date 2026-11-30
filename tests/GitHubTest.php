@@ -58,7 +58,7 @@ class GitHubTest extends TestCase
     private function fakeGitHub(bool $exists = false, array $hooks = [], array $vendorMaintainers = [], ?string $origin = null, bool $rebaseFails = false): void
     {
         Http::fake(function (Request $request) use ($exists, $hooks, $vendorMaintainers) {
-            $this->sent[] = ['method' => $request->method(), 'url' => $request->url(), 'data' => $request->data(), 'body' => $request->body()];
+            $this->sent[] = ['method' => $request->method(), 'url' => $request->url(), 'data' => $request->data(), 'body' => $request->body(), 'auth' => $request->header('Authorization')[0] ?? ''];
             $url = $request->url();
 
             return match (true) {
@@ -421,5 +421,130 @@ class GitHubTest extends TestCase
 
         $page = $this->actingAs($this->admin())->get('/modules')->assertOk();
         $local ? $page->assertSee('Publish') : $this->assertTrue(true);
+    }
+
+    /** Someone's own GitHub account, connected on Profile. */
+    private function ownAccount(User $user, string $login): void
+    {
+        Setting::putSecret("github.token.user.{$user->id}", "gho_{$login}");
+        Setting::put("github.login.user.{$user->id}", $login);
+        Setting::put("github.owners.user.{$user->id}", json_encode([$login, 'westmschools']));
+    }
+
+    public function test_people_with_their_own_account_publish_as_themselves_and_others_use_the_districts(): void
+    {
+        $this->connected();
+        Setting::putSecret('github.packagist_token', 'pk-token');
+        $ted = $this->admin();
+        $this->ownAccount($ted, 'ted');
+        $this->fakeGitHub();
+
+        $this->actingAs($ted)->post('/modules/publish', ['package' => 'westmschools/zz-publish-test', 'owner' => 'westmschools', 'visibility' => 'packagist', 'version' => '1.0.0'])
+            ->assertSessionHas('modules_status');
+
+        $this->assertSame('Bearer gho_ted', $this->sentTo('POST', '/orgs/westmschools/repos')[0]['auth']);
+        // One Packagist account for the district: the webhook and the submission use it, whoever publishes.
+        $this->assertSame('https://packagist.org/api/github?username=dylan', $this->sentTo('POST', '/hooks')[0]['data']['config']['url']);
+        $this->assertSame('Bearer dylan:pk-token', $this->sentTo('POST', 'create-package')[0]['auth']);
+        Process::assertRan(fn ($p) => in_array('user.name=ted', $p->command, true) && in_array('commit', $p->command, true));
+        Process::assertRan(fn ($p) => in_array('push', $p->command, true) && str_contains(implode(' ', $p->command), base64_encode('x-access-token:gho_ted')));
+
+        $this->sent = [];
+        $this->actingAs($this->admin())->post('/modules/publish', ['package' => 'westmschools/zz-publish-test', 'owner' => 'dylan', 'visibility' => 'public', 'version' => '1.0.1']);
+        $this->assertSame('Bearer gho_secret', $this->sentTo('POST', '/user/repos')[0]['auth']);
+    }
+
+    public function test_the_packagist_username_can_be_its_own_without_a_district_account(): void
+    {
+        Setting::putSecret('github.packagist_token', 'pk-token');
+        Setting::put('github.packagist_username', 'DylanBanta-WM');
+        $ted = $this->admin();
+        $this->ownAccount($ted, 'ted');
+        $this->fakeGitHub(vendorMaintainers: ['dylanbanta-wm']);
+
+        $this->actingAs($ted)->post('/modules/publish', ['package' => 'westmschools/zz-publish-test', 'owner' => 'ted', 'visibility' => 'packagist', 'version' => '1.0.0'])
+            ->assertSessionHasNoErrors();
+
+        $this->assertSame('https://packagist.org/api/github?username=DylanBanta-WM', $this->sentTo('POST', '/hooks')[0]['data']['config']['url']);
+        $this->assertSame('Bearer DylanBanta-WM:pk-token', $this->sentTo('POST', 'create-package')[0]['auth']);
+    }
+
+    public function test_the_packagist_username_is_checked_with_the_token(): void
+    {
+        $answers = [['access_token' => 'unused']];
+        $this->fakeDeviceFlow($answers);
+
+        $this->actingAs($this->admin())->post('/administration/github', ['client_id' => 'Iv1.x', 'packagist_username' => 'someone', 'token' => 'pk-good'])
+            ->assertSessionHasErrors(['token' => 'Packagist didn\'t accept this API token for someone.']);
+        $this->actingAs($this->admin())->post('/administration/github', ['client_id' => 'Iv1.x', 'packagist_username' => 'dylan', 'token' => 'pk-good'])
+            ->assertSessionHasNoErrors();
+        $this->assertSame('dylan', Setting::get('github.packagist_username'));
+    }
+
+    public function test_each_person_who_publishes_connects_their_own_account_on_profile(): void
+    {
+        Setting::put('github.client_id', 'Iv1.x');
+        $this->connected();
+        $admin = $this->admin();
+        $answers = [['access_token' => 'gho_mine']];
+        $this->fakeDeviceFlow($answers);
+
+        $this->actingAs($admin)->get('/profile')->assertSee('Your GitHub account')->assertSee('Connect GitHub');
+        $this->actingAs($admin)->from('/profile')->post('/profile/github/connect')->assertRedirect('/profile');
+        $this->actingAs($admin)->get('/profile')->assertSee('ABCD-1234');
+        $this->actingAs($admin)->get('/settings/github')->assertDontSee('ABCD-1234');
+
+        $this->travel(11)->seconds();
+        $this->actingAs($admin)->postJson('/profile/github/connect/check')->assertExactJson(['done' => true]);
+
+        $this->assertSame('gho_mine', Setting::getSecret("github.token.user.{$admin->id}"));
+        $this->assertSame(['dylan', 'westmschools'], json_decode(Setting::get("github.owners.user.{$admin->id}"), true));
+        $this->assertSame('gho_secret', Setting::getSecret('github.token'), 'the district account is untouched');
+        $this->actingAs($admin)->get('/profile')->assertSee('Connected as dylan.');
+
+        $this->actingAs($admin)->post('/profile/github/disconnect');
+        $this->assertNull(Setting::getSecret("github.token.user.{$admin->id}"));
+        $this->assertSame('gho_secret', Setting::getSecret('github.token'));
+    }
+
+    public function test_people_who_cant_publish_have_no_github_account_of_their_own(): void
+    {
+        Setting::put('github.client_id', 'Iv1.x');
+        $user = User::factory()->create();
+
+        $this->actingAs($user)->get('/profile')->assertOk()->assertDontSee('Your GitHub account');
+        $this->actingAs($user)->post('/profile/github/connect')->assertForbidden();
+    }
+
+    public function test_a_new_oauth_app_disconnects_everyone(): void
+    {
+        Http::fake(['github.com/login/device/code' => Http::response(['device_code' => 'x'])]);
+        Setting::put('github.client_id', 'Iv1.old');
+        Setting::putSecret('github.packagist_token', 'pk-token');
+        $this->connected();
+        $ted = $this->admin();
+        $this->ownAccount($ted, 'ted');
+
+        $this->actingAs($ted)->post('/administration/github', ['client_id' => 'Iv1.new'])->assertSessionHasNoErrors();
+
+        $this->assertNull(Setting::getSecret('github.token'));
+        $this->assertNull(Setting::getSecret("github.token.user.{$ted->id}"));
+        $this->assertSame('pk-token', Setting::getSecret('github.packagist_token'));
+    }
+
+    public function test_chat_publishes_as_the_person_in_the_chat(): void
+    {
+        $this->connected();
+        $this->fakeGitHub(exists: true);
+        $ted = $this->admin();
+        $this->ownAccount($ted, 'ted');
+
+        $conversation = Conversation::create(['user_id' => $ted->id, 'title' => 'Publish']);
+        HarnessTask::create(['source' => 'chat', 'reference' => (string) $conversation->id, 'prompt' => 'x', 'status' => 'running']);
+
+        GitHubServer::tool(PublishModuleTool::class, ['folder' => 'zz-publish-test', 'visibility' => 'public'])->assertOk();
+
+        $this->assertSame('Bearer gho_ted', $this->sentTo('PATCH', '/repos/ted/zz-publish-test')[0]['auth']);
+        $this->assertSame('dylan', GitHub::login(), 'back to the district account afterwards');
     }
 }

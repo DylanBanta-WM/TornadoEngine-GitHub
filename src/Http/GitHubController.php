@@ -3,6 +3,7 @@
 namespace TornadoEngine\GitHub\Http;
 
 use App\Models\Setting;
+use App\Models\User;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
@@ -18,45 +19,64 @@ use TornadoEngine\GitHub\Publisher;
 
 class GitHubController extends Controller
 {
-    /** The district's GitHub OAuth app and Packagist API token; only saved if GitHub and Packagist accept them. */
+    /**
+     * The district's GitHub OAuth app, and the Packagist account everyone publishes with (its username and API token);
+     * only saved if GitHub and Packagist accept them.
+     */
     public function save(Request $request): RedirectResponse
     {
         $tokenSaved = Setting::getSecret('github.packagist_token') !== null;
         $data = $request->validate([
             'client_id' => ['required', 'string', 'max:100'],
+            'packagist_username' => ['nullable', 'string', 'max:100'],
             'token' => [$tokenSaved ? 'nullable' : 'required', 'string', 'max:255'],
         ]);
         $clientId = trim($data['client_id']);
+        $username = trim((string) ($data['packagist_username'] ?? ''));
         $token = trim((string) ($data['token'] ?? ''));
 
         $errors = [];
         if ($problem = GitHub::check($clientId)) {
             $errors['client_id'] = $problem;
         }
-        // The Packagist username is the GitHub login; without a connected account, it's checked once one connects.
-        if ($token !== '' && ($login = GitHub::login()) !== null) {
+        // Without a username (or a district account to take it from), the token is checked once the district account connects.
+        $checkAs = $username !== '' ? $username : (string) GitHub::loginOf(null);
+        $checkToken = $token !== '' ? $token : ($username !== (string) Setting::get('github.packagist_username') ? (string) Setting::getSecret('github.packagist_token') : '');
+        if ($checkToken !== '' && $checkAs !== '') {
             try {
-                if (! Publisher::packagistAccepts($login, $token)) {
-                    $errors['token'] = __('Packagist didn\'t accept this API token for :login.', ['login' => $login]);
+                if (! Publisher::packagistAccepts($checkAs, $checkToken)) {
+                    $errors['token'] = __('Packagist didn\'t accept this API token for :login.', ['login' => $checkAs]);
                 }
             } catch (ConnectionException) {
                 $errors['token'] = __('Packagist didn\'t answer. Try again.');
             }
         }
         if ($errors) {
-            return back()->withErrors($errors)->withInput($request->only('client_id'));
+            return back()->withErrors($errors)->withInput($request->only('client_id', 'packagist_username'));
         }
 
         if ($clientId !== Setting::get('github.client_id')) {
             Setting::put('github.client_id', $clientId);
-            GitHub::disconnect();
-            $request->session()->forget('github.device');
+            GitHub::disconnectEveryone();
+            $request->session()->forget(['github.device.district', 'github.device.me']);
         }
+        Setting::put('github.packagist_username', $username === '' ? null : $username);
         if ($token !== '') {
             Setting::putSecret('github.packagist_token', $token);
         }
 
         return back()->with('github_status', __('Saved.'));
+    }
+
+    /** Which account a request is about: the district's (Administration) or the person's own (Profile). */
+    private static function for(Request $request): string
+    {
+        return $request->route('for') === 'me' ? 'me' : 'district';
+    }
+
+    private static function account(Request $request): ?User
+    {
+        return self::for($request) === 'me' ? $request->user() : null;
     }
 
     /** Starts GitHub's device flow: the page shows the code to enter at github.com. */
@@ -69,7 +89,7 @@ class GitHubController extends Controller
         }
 
         $interval = max(5, (int) ($device['interval'] ?? 5));
-        $request->session()->put('github.device', ['code' => $device['device_code'], 'user_code' => $device['user_code'], 'uri' => $device['verification_uri'], 'interval' => $interval, 'next' => self::now() + $interval]);
+        $request->session()->put('github.device.'.self::for($request), ['code' => $device['device_code'], 'user_code' => $device['user_code'], 'uri' => $device['verification_uri'], 'interval' => $interval, 'next' => self::now() + $interval]);
 
         return back();
     }
@@ -80,7 +100,8 @@ class GitHubController extends Controller
      */
     public function check(Request $request, GitHub $github): JsonResponse
     {
-        $device = $request->session()->get('github.device');
+        $key = 'github.device.'.self::for($request);
+        $device = $request->session()->get($key);
         if (! $device) {
             return response()->json(['done' => true]);
         }
@@ -91,28 +112,26 @@ class GitHubController extends Controller
         }
 
         try {
-            $interval = $github->finishConnecting($device['code'], (int) $device['interval']);
+            $interval = $github->finishConnecting($device['code'], (int) $device['interval'], self::account($request));
         } catch (ConnectionException) {
             $interval = (int) $device['interval'];
         } catch (Throwable $e) {
-            $request->session()->forget('github.device');
+            $request->session()->forget($key);
 
             return response()->json(['done' => true, 'error' => $e instanceof RuntimeException ? $e->getMessage() : __('GitHub didn\'t connect. Start again.')]);
         }
 
         if ($interval !== null) {
             // A second to spare, so GitHub never sees two requests closer than the interval.
-            $request->session()->put('github.device', [...$device, 'interval' => $interval, 'next' => self::now() + $interval + 1]);
+            $request->session()->put($key, [...$device, 'interval' => $interval, 'next' => self::now() + $interval + 1]);
 
             return response()->json(['done' => false, 'interval' => $interval + 1]);
         }
 
-        $request->session()->forget('github.device');
-        try {
-            Setting::put('github.owners', json_encode($github->owners()));
-        } catch (Throwable) {
+        $request->session()->forget($key);
+        if (self::for($request) === 'district') {
+            $this->checkPackagistToken($request);
         }
-        $this->checkPackagistToken($request);
 
         return response()->json(['done' => true]);
     }
@@ -127,8 +146,8 @@ class GitHubController extends Controller
 
     public function disconnect(Request $request): RedirectResponse
     {
-        GitHub::disconnect();
-        $request->session()->forget('github.device');
+        GitHub::disconnect(self::account($request));
+        $request->session()->forget('github.device.'.self::for($request));
 
         return back();
     }
@@ -139,11 +158,14 @@ class GitHubController extends Controller
         return now()->getTimestampMs() / 1000;
     }
 
-    /** A Packagist token saved before an account was connected is checked now, with the account's login. */
+    /** A Packagist token saved without a username is checked now, with the district account's login. */
     private function checkPackagistToken(Request $request): void
     {
+        if (Setting::get('github.packagist_username')) {
+            return;
+        }
         $token = Setting::getSecret('github.packagist_token');
-        $login = (string) GitHub::login();
+        $login = (string) GitHub::loginOf(null);
         try {
             if ($token === null || Publisher::packagistAccepts($login, $token)) {
                 return;

@@ -47,10 +47,16 @@ class Publisher
         return array_search(strtolower($package), self::localModules(), true) ?: null;
     }
 
-    /** A Packagist API token, and a connected GitHub account: Packagist accounts sign up with GitHub, so its login is the username. */
+    /** The district's Packagist API token and its username, shared by everyone who publishes. */
     public static function packagistConfigured(): bool
     {
-        return GitHub::login() !== null && Setting::getSecret('github.packagist_token') !== null;
+        return self::packagistUsername() !== '' && Setting::getSecret('github.packagist_token') !== null;
+    }
+
+    /** The Packagist account the token belongs to: as saved, or else the district's GitHub account (Packagist signs up with GitHub). */
+    public static function packagistUsername(): string
+    {
+        return (string) (Setting::get('github.packagist_username') ?: GitHub::loginOf(null));
     }
 
     /**
@@ -164,14 +170,14 @@ class Publisher
     private function checkVendor(string $package): void
     {
         $vendor = strtok($package, '/');
-        $login = strtolower((string) GitHub::login());
+        $login = strtolower(self::packagistUsername());
         $names = Http::acceptJson()->timeout(15)->get('https://packagist.org/packages/list.json', ['vendor' => $vendor])->json('packageNames') ?? [];
         if ($names === []) {
             return;
         }
         $maintainers = Http::acceptJson()->timeout(15)->get('https://packagist.org/packages/'.$names[0].'.json')->json('package.maintainers') ?? [];
         if ($maintainers !== [] && ! in_array($login, array_map(fn ($m) => strtolower((string) ($m['name'] ?? '')), $maintainers), true)) {
-            throw new RuntimeException(__('The Packagist vendor :vendor belongs to another account, so :login can\'t publish under it. Use your district\'s vendor name in the module\'s composer.json.', ['vendor' => $vendor, 'login' => GitHub::login()]));
+            throw new RuntimeException(__('The Packagist vendor :vendor belongs to another account, so :login can\'t publish under it. Use your district\'s vendor name in the module\'s composer.json.', ['vendor' => $vendor, 'login' => self::packagistUsername()]));
         }
     }
 
@@ -274,11 +280,10 @@ class Publisher
      */
     private function packagist(string $owner, string $name, string $url, string $package): string
     {
-        $username = (string) GitHub::login();
+        $username = self::packagistUsername();
         $token = (string) Setting::getSecret('github.packagist_token');
 
-        // The webhook tells Packagist about every push from now on. Its address names the Packagist user (the GitHub
-        // login); one made without it (by GitHub module 0.2) gets 404 from Packagist, so it's corrected.
+        // The webhook tells Packagist about every push from now on. Its address names the Packagist user; one made without it (by GitHub module 0.2) gets 404 from Packagist, so it's corrected.
         $config = ['url' => 'https://packagist.org/api/github?username='.rawurlencode($username), 'content_type' => 'json', 'secret' => $token, 'insecure_ssl' => '0'];
         $existing = collect($this->github->api()->get("/repos/{$owner}/{$name}/hooks")->json() ?? [])
             ->first(fn ($hook) => str_starts_with((string) ($hook['config']['url'] ?? ''), 'https://packagist.org/api/github'));

@@ -37,7 +37,7 @@
                     <div>
                         <x-input-label :for="'owner-'.$folder" :value="__('Owner')" />
                         <select id="owner-{{ $folder }}" name="owner" class="{{ $select }}">
-                            @foreach (json_decode(\App\Models\Setting::get('github.owners') ?? 'null', true) ?: [\TornadoEngine\GitHub\GitHub::login()] as $owner)
+                            @foreach (\TornadoEngine\GitHub\GitHub::ownerChoices() as $owner)
                                 <option value="{{ $owner }}">{{ $owner }}</option>
                             @endforeach
                         </select>
