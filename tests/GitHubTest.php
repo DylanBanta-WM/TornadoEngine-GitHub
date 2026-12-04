@@ -18,6 +18,10 @@ use TornadoEngine\GitHub\GitHub;
 use TornadoEngine\GitHub\Maintainer;
 use TornadoEngine\GitHub\Mcp\GitHubServer;
 use TornadoEngine\GitHub\Mcp\PublishModuleTool;
+use TornadoEngine\GitHub\Mcp\ReleaseChangesTool;
+use App\Updates\GitCredentials;
+use App\Updates\UpdateJob;
+use TornadoEngine\GitHub\Unreleased;
 use TornadoEngine\GitHub\Publisher;
 
 class GitHubTest extends TestCase
@@ -546,5 +550,40 @@ class GitHubTest extends TestCase
 
         $this->assertSame('Bearer gho_ted', $this->sentTo('PATCH', '/repos/ted/zz-publish-test')[0]['auth']);
         $this->assertSame('dylan', GitHub::login(), 'back to the district account afterwards');
+    }
+
+    public function test_chat_releases_changes_only_to_code_the_account_can_push_to(): void
+    {
+        if (! method_exists(UpdateJob::class, 'release')) {
+            $this->markTestSkipped('Needs Core 0.40.');
+        }
+        $this->connected();
+        Http::fake(['api.github.com/repos/*' => Http::response(['permissions' => ['push' => true]])]);
+        Setting::put('district.commits', json_encode(['base' => 'v0.40.0', 'commits' => [['hash' => 'a', 'message' => 'x', 'date' => now()->toIso8601String()]], 'releasable' => 1]));
+        $admin = $this->admin();
+
+        GitHubServer::tool(ReleaseChangesTool::class, [])->assertHasErrors();
+
+        $conversation = Conversation::create(['user_id' => $admin->id, 'title' => 'Release']);
+        HarnessTask::create(['source' => 'chat', 'reference' => (string) $conversation->id, 'prompt' => 'x', 'status' => 'running']);
+
+        GitHubServer::tool(ReleaseChangesTool::class, [])->assertOk()->assertSee('Core (1 change)');
+
+        // The updater does the release (it isn't running here), as the person in the chat.
+        config(['chat.install_wait' => 0]);
+        GitHubServer::tool(ReleaseChangesTool::class, ['level' => 'patch', 'message' => 'Fix it'])->assertHasErrors();
+        $job = UpdateJob::latest('id')->first();
+        $this->assertSame(['release', null, 'patch', 'Fix it', $admin->id], [$job->kind, $job->package, $job->version, $job->message, $job->user_id]);
+
+        $credentials = app(GitCredentials::class);
+        $this->assertSame('Authorization: Basic '.base64_encode('x-access-token:gho_secret'), $credentials->header($job, 'https://github.com/x/y.git'));
+        $this->assertSame('dylan', $credentials->name($job));
+
+        // The bell reminds people who can release.
+        $this->assertSame('Unreleased changes', app(Unreleased::class)->notifications()[0]['title']);
+
+        $job->update(['status' => 'done']);
+        Http::fake(['api.github.com/repos/*' => Http::response(['permissions' => ['push' => false]])]);
+        GitHubServer::tool(ReleaseChangesTool::class, ['package' => 'someone/else', 'level' => 'patch', 'message' => 'x'])->assertHasErrors();
     }
 }

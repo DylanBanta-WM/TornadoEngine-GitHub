@@ -38,6 +38,15 @@ class GitHubServiceProvider extends ServiceProvider
             $docs->add('github', __('Set up GitHub'), 'github::docs.setup', order: 50);
         });
 
+        // Core 0.40+: releases from this site push as the person who asked, and the bell lists what's unreleased.
+        if (interface_exists(\App\Updates\GitCredentials::class)) {
+            $this->app->bind(\App\Updates\GitCredentials::class, ReleaseCredentials::class);
+        }
+        $this->callAfterResolving('TornadoEngine\\Notifications\\Notifications', function ($notifications) {
+            $notifications->source('github-unreleased', fn (User $user) => $user->can('github.publish')
+                ? GitHub::as($user, fn () => app(Unreleased::class)->notifications()) : []);
+        });
+
         // Chat's tool for publishing (the website does it; Claude never gets the tokens).
         $mcp->server('tornado-github', '/mcp/github');
     }

@@ -75,6 +75,14 @@ class Maintainer
         }
         File::ensureDirectoryExists(base_path('modules'));
 
+        // Core 0.40+: a customized copy (the district branch at the installed release), so Release Changes can
+        // release it and the site moves back onto the official version afterwards.
+        if (method_exists(UpdateJob::class, 'release')) {
+            UpdateJob::queue('customize', '', $package);
+
+            return $folder;
+        }
+
         $auth = 'Authorization: Basic '.base64_encode('x-access-token:'.GitHub::token());
         $result = Publisher::gitRun(base_path('modules'), ['-c', "http.extraHeader={$auth}", 'clone', '-q', "https://github.com/{$repo['owner']}/{$repo['name']}.git", $dir], 300);
         if (! $result->successful()) {
