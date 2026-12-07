@@ -42,6 +42,10 @@ class GitHubServiceProvider extends ServiceProvider
         if (interface_exists(\App\Updates\GitCredentials::class)) {
             $this->app->bind(\App\Updates\GitCredentials::class, ReleaseCredentials::class);
         }
+        // Core 0.41+: changes this site can't release can be suggested, as a pull request from the person's copy.
+        if (interface_exists(\App\Updates\GitSuggestions::class)) {
+            $this->app->bind(\App\Updates\GitSuggestions::class, Suggestions::class);
+        }
         $this->callAfterResolving('TornadoEngine\\Notifications\\Notifications', function ($notifications) {
             $notifications->source('github-unreleased', fn (User $user) => $user->can('github.publish')
                 ? GitHub::as($user, fn () => app(Unreleased::class)->notifications()) : []);

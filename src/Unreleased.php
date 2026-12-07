@@ -43,19 +43,47 @@ class Unreleased
             fn () => (bool) $this->github->api()->get("/repos/{$repo}")->json('permissions.push'));
     }
 
-    /** For the bell: one line listing them. */
-    public function notifications(): array
+    /**
+     * This site's changes to Core and official modules it can't push to, which it could suggest instead (Core 0.41+).
+     * Ones already suggested are left out until there are newer changes.
+     *
+     * @return list<array{name: string, package: ?string, changes: int}>
+     */
+    public function suggestable(): array
     {
-        $all = $this->all();
-        if ($all === []) {
+        if (! GitHub::connected() || ! method_exists(DistrictBranch::class, 'suggested')) {
             return [];
         }
-        $list = implode(', ', array_map(fn ($item) => "{$item['name']} ({$item['changes']})", $all));
+        $suggested = DistrictBranch::suggested();
+        $fresh = fn (string $target, array $commits) => ($suggested[$target]['head'] ?? null) !== (end($commits)['hash'] ?? null);
+        $all = [];
+        $core = DistrictBranch::remembered();
+        if ((int) ($core['releasable'] ?? 0) > 0 && $fresh('core', $core['commits'] ?? []) && ! $this->canPushCore()) {
+            $all[] = ['name' => 'Core', 'package' => null, 'changes' => (int) $core['releasable']];
+        }
+        foreach (DistrictBranch::rememberedModules() as $package => $summary) {
+            $commits = $summary['commits'] ?? [];
+            if ($commits !== [] && $fresh($package, $commits) && Maintainer::repository($package) && ! $this->maintainer->canPush($package)) {
+                $all[] = ['name' => $package, 'package' => $package, 'changes' => count($commits)];
+            }
+        }
 
-        return [[
-            'title' => __('Unreleased changes'),
-            'text' => __(':list. Tell Chat when they\'re ready to release.', ['list' => $list]),
-            'url' => \Illuminate\Support\Facades\Route::has('chat.index') ? route('chat.index') : null,
-        ]];
+        return $all;
+    }
+
+    /** For the bell: one line listing what could be released, and one for what could be suggested. */
+    public function notifications(): array
+    {
+        $line = fn (array $items) => implode(', ', array_map(fn ($item) => "{$item['name']} ({$item['changes']})", $items));
+        $chat = \Illuminate\Support\Facades\Route::has('chat.index') ? route('chat.index') : null;
+        $notifications = [];
+        if ($all = $this->all()) {
+            $notifications[] = ['title' => __('Unreleased changes'), 'text' => __(':list. Tell Chat when they\'re ready to release.', ['list' => $line($all)]), 'url' => $chat];
+        }
+        if ($suggestable = $this->suggestable()) {
+            $notifications[] = ['title' => __('Changes you could suggest'), 'text' => __(':list. Your GitHub account can\'t release these, but Chat can suggest them to the official version.', ['list' => $line($suggestable)]), 'url' => $chat];
+        }
+
+        return $notifications;
     }
 }

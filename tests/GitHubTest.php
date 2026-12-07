@@ -19,6 +19,7 @@ use TornadoEngine\GitHub\Maintainer;
 use TornadoEngine\GitHub\Mcp\GitHubServer;
 use TornadoEngine\GitHub\Mcp\PublishModuleTool;
 use TornadoEngine\GitHub\Mcp\ReleaseChangesTool;
+use TornadoEngine\GitHub\Mcp\SuggestChangesTool;
 use App\Updates\GitCredentials;
 use App\Updates\UpdateJob;
 use TornadoEngine\GitHub\Unreleased;
@@ -585,5 +586,76 @@ class GitHubTest extends TestCase
         $job->update(['status' => 'done']);
         Http::fake(['api.github.com/repos/*' => Http::response(['permissions' => ['push' => false]])]);
         GitHubServer::tool(ReleaseChangesTool::class, ['package' => 'someone/else', 'level' => 'patch', 'message' => 'x'])->assertHasErrors();
+    }
+
+    public function test_changes_to_code_the_account_cant_push_to_are_suggested_from_a_fork(): void
+    {
+        if (! interface_exists(\App\Updates\GitSuggestions::class)) {
+            $this->markTestSkipped('Needs Core 0.41.');
+        }
+        $this->connected();
+        $sent = [];
+        Http::fake(function (Request $request) use (&$sent) {
+            $sent[] = [$request->method(), $request->url(), $request->data()];
+
+            return match (true) {
+                $request->method() === 'POST' && str_ends_with($request->url(), '/forks') => Http::response(['full_name' => 'dylan/TornadoEngineCore'], 202),
+                str_contains($request->url(), '/repos/dylan/TornadoEngineCore/branches') => Http::response([['name' => 'main']]),
+                $request->method() === 'POST' && str_ends_with($request->url(), '/pulls') => Http::response(['html_url' => 'https://github.com/DylanBanta-WM/TornadoEngineCore/pull/7'], 201),
+                default => Http::response(['permissions' => ['push' => false]]),
+            };
+        });
+        Setting::put('district.commits', json_encode(['base' => 'v0.41.0', 'commits' => [['hash' => 'a', 'message' => 'x', 'date' => now()->toIso8601String()]], 'releasable' => 1]));
+        $admin = $this->admin();
+        $this->actingAs($admin);
+
+        // Can't push to Core, so it can be suggested, and the bell says so.
+        $suggestions = app(\App\Updates\GitSuggestions::class);
+        $this->assertTrue($suggestions->canSuggest(null));
+        $this->assertSame(['Changes you could suggest'], array_column(app(Unreleased::class)->notifications(), 'title'));
+
+        $job = UpdateJob::suggest(null, 'Greetings say hi', $admin->id);
+        $official = 'https://github.com/DylanBanta-WM/TornadoEngineCore.git';
+        $this->assertSame('https://github.com/dylan/TornadoEngineCore.git', $suggestions->fork($job, $official));
+        $this->assertSame('https://github.com/DylanBanta-WM/TornadoEngineCore/pull/7', $suggestions->propose($job, $official, 'tornado-engine/suggest-1', 'Greetings say hi', 'From a site'));
+        $pull = collect($sent)->first(fn ($r) => str_ends_with($r[1], '/pulls'));
+        $this->assertSame('https://api.github.com/repos/DylanBanta-WM/TornadoEngineCore/pulls', $pull[1]);
+        $this->assertSame(['dylan:tornado-engine/suggest-1', 'main', 'Greetings say hi'], [$pull[2]['head'], $pull[2]['base'], $pull[2]['title']]);
+
+        // Once suggested, the bell stops asking until there's something newer.
+        \App\Updates\DistrictBranch::saveSuggested('core', ['url' => 'https://github.com/x/y/pull/7', 'head' => 'a', 'at' => now()->toIso8601String()]);
+        $this->assertSame([], app(Unreleased::class)->notifications());
+    }
+
+    public function test_chat_suggests_changes_for_people_allowed_to_publish(): void
+    {
+        if (! interface_exists(\App\Updates\GitSuggestions::class)) {
+            $this->markTestSkipped('Needs Core 0.41.');
+        }
+        $this->connected();
+        $push = false;
+        Http::fake(function () use (&$push) {
+            return Http::response(['permissions' => ['push' => $push]]);
+        });
+        Setting::put('district.commits', json_encode(['base' => 'v0.41.0', 'commits' => [['hash' => 'a', 'message' => 'x', 'date' => now()->toIso8601String()]], 'releasable' => 1]));
+        $admin = $this->admin();
+
+        GitHubServer::tool(SuggestChangesTool::class, [])->assertHasErrors();
+
+        $conversation = Conversation::create(['user_id' => $admin->id, 'title' => 'Suggest']);
+        HarnessTask::create(['source' => 'chat', 'reference' => (string) $conversation->id, 'prompt' => 'x', 'status' => 'running']);
+        GitHubServer::tool(SuggestChangesTool::class, [])->assertOk()->assertSee('Core (1 change)');
+
+        // The updater does it (it isn't running here), as the person in the chat.
+        config(['chat.install_wait' => 0]);
+        GitHubServer::tool(SuggestChangesTool::class, ['message' => 'Greetings say hi'])->assertHasErrors();
+        $job = UpdateJob::latest('id')->first();
+        $this->assertSame(['suggest', null, 'Greetings say hi', $admin->id], [$job->kind, $job->package, $job->message, $job->user_id]);
+
+        // Code this site can release isn't suggested.
+        $job->update(['status' => 'done']);
+        $push = true;
+        \Illuminate\Support\Facades\Cache::flush();
+        GitHubServer::tool(SuggestChangesTool::class, ['message' => 'Again'])->assertHasErrors()->assertSee('release_changes');
     }
 }
